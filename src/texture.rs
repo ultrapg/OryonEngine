@@ -1,35 +1,124 @@
 use image::{imageops::FilterType, DynamicImage, GenericImageView};
 use std::path::Path;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureFilterMode {
+    Trilinear,
+    Bilinear,
+    Nearest,
+}
+
+impl TextureFilterMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            TextureFilterMode::Trilinear => "TRILINEAR",
+            TextureFilterMode::Bilinear => "BILINEAR",
+            TextureFilterMode::Nearest => "NEAREST / POINT",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            TextureFilterMode::Trilinear => TextureFilterMode::Bilinear,
+            TextureFilterMode::Bilinear => TextureFilterMode::Nearest,
+            TextureFilterMode::Nearest => TextureFilterMode::Trilinear,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextureResolution {
+    Full2K,
+    Half1K,
+    Quarter512,
+    Eighth256,
+}
+
+impl TextureResolution {
+    pub fn lod_bias(&self) -> f32 {
+        match self {
+            TextureResolution::Full2K => 0.0,
+            TextureResolution::Half1K => 1.0,
+            TextureResolution::Quarter512 => 2.0,
+            TextureResolution::Eighth256 => 3.0,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            TextureResolution::Full2K => "2048 x 2048 (2K)",
+            TextureResolution::Half1K => "1024 x 1024 (1K)",
+            TextureResolution::Quarter512 => "512 x 512 (Q)",
+            TextureResolution::Eighth256 => "256 x 256 (Low)",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            TextureResolution::Full2K => TextureResolution::Half1K,
+            TextureResolution::Half1K => TextureResolution::Quarter512,
+            TextureResolution::Quarter512 => TextureResolution::Eighth256,
+            TextureResolution::Eighth256 => TextureResolution::Full2K,
+        }
+    }
+}
+
+pub struct LayerMipLevel {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+pub struct PbrTexturesData {
+    pub width: u32,
+    pub height: u32,
+    pub layers: u32,
+    pub mip_count: u32,
+    pub albedo_mips: Vec<Vec<LayerMipLevel>>, // [layer][level]
+    pub normal_mips: Vec<Vec<LayerMipLevel>>,
+    pub orm_mips: Vec<Vec<LayerMipLevel>>,
+}
+
 pub struct PbrTextures {
     pub bind_group_layout: wgpu::BindGroupLayout,
     pub bind_group: wgpu::BindGroup,
+    pub sampler_trilinear: wgpu::Sampler,
+    pub sampler_bilinear: wgpu::Sampler,
+    pub sampler_nearest: wgpu::Sampler,
+    pub current_filter: TextureFilterMode,
+    albedo_view: wgpu::TextureView,
+    normal_view: wgpu::TextureView,
+    orm_view: wgpu::TextureView,
 }
 
-fn generate_mip_chain_rgba8(base_img: &DynamicImage, mip_count: u32) -> Vec<(u32, u32, Vec<u8>)> {
+fn generate_mip_chain_rgba8(base_img: &DynamicImage, mip_count: u32) -> Vec<LayerMipLevel> {
     let mut chain = Vec::with_capacity(mip_count as usize);
     let mut current = base_img.clone();
     
     for _level in 0..mip_count {
         let (w, h) = current.dimensions();
-        chain.push((w, h, current.to_rgba8().into_raw()));
+        chain.push(LayerMipLevel {
+            width: w,
+            height: h,
+            data: current.to_rgba8().into_raw(),
+        });
         if w > 1 || h > 1 {
             let next_w = (w / 2).max(1);
             let next_h = (h / 2).max(1);
-            current = current.resize_exact(next_w, next_h, FilterType::Lanczos3);
+            current = current.resize_exact(next_w, next_h, FilterType::Triangle);
         }
     }
     chain
 }
 
-fn generate_mip_chain_normal(base_img: &DynamicImage, mip_count: u32) -> Vec<(u32, u32, Vec<u8>)> {
+fn generate_mip_chain_normal(base_img: &DynamicImage, mip_count: u32) -> Vec<LayerMipLevel> {
     let mut chain = Vec::with_capacity(mip_count as usize);
     let mut current = base_img.clone();
     
     for level in 0..mip_count {
         let (w, h) = current.dimensions();
         let mut rgba = current.to_rgba8();
-        // Renormalize normal vectors at lower mip levels to avoid loss of specular contrast
+        // Renormalize normal vectors at lower mip levels
         if level > 0 {
             for pixel in rgba.pixels_mut() {
                 let nx = (pixel[0] as f32 / 255.0) * 2.0 - 1.0;
@@ -41,282 +130,255 @@ fn generate_mip_chain_normal(base_img: &DynamicImage, mip_count: u32) -> Vec<(u3
                 pixel[2] = (((nz / len) * 0.5 + 0.5) * 255.0).clamp(0.0, 255.0) as u8;
             }
         }
-        chain.push((w, h, rgba.into_raw()));
+        chain.push(LayerMipLevel {
+            width: w,
+            height: h,
+            data: rgba.into_raw(),
+        });
         if w > 1 || h > 1 {
             let next_w = (w / 2).max(1);
             let next_h = (h / 2).max(1);
-            current = current.resize_exact(next_w, next_h, FilterType::Lanczos3);
+            current = current.resize_exact(next_w, next_h, FilterType::Triangle);
         }
     }
     chain
 }
 
+fn check_file_exists(path: &str) -> Result<(), String> {
+    if !Path::new(path).exists() {
+        Err(format!("Asset file not found: '{}'", path))
+    } else {
+        Ok(())
+    }
+}
+
+/// Loads all PBR image assets with progress reporting and graceful error handling
+pub fn load_pbr_assets_data(
+    progress_fn: impl Fn(f32, &str),
+) -> Result<PbrTexturesData, String> {
+    let width = 2048u32;
+    let height = 2048u32;
+    let layers = 3u32;
+    let mip_count = 12u32;
+
+    let albedo_paths = [
+        "assets/Tiles/Tiles138_2K-JPG_Color.jpg",
+        "assets/Gold/Metal048C_2K-JPG_Color.jpg",
+        "assets/Brushed_Copper/Metal058A_2K-JPG_Color.jpg",
+    ];
+
+    let normal_paths = [
+        "assets/Tiles/Tiles138_2K-JPG_NormalGL.jpg",
+        "assets/Gold/Metal048C_2K-JPG_NormalGL.jpg",
+        "assets/Brushed_Copper/Metal058A_2K-JPG_NormalGL.jpg",
+    ];
+
+    let rough_paths = [
+        "assets/Tiles/Tiles138_2K-JPG_Roughness.jpg",
+        "assets/Gold/Metal048C_2K-JPG_Roughness.jpg",
+        "assets/Brushed_Copper/Metal058A_2K-JPG_Roughness.jpg",
+    ];
+
+    let ao_path_tiles = "assets/Tiles/Tiles138_2K-JPG_AmbientOcclusion.jpg";
+    let disp_path_tiles = "assets/Tiles/Tiles138_2K-JPG_Displacement.jpg";
+
+    // 1. Verify existence of all asset files
+    progress_fn(0.05, "Verifying asset files in assets/...");
+    for p in albedo_paths.iter().chain(normal_paths.iter()).chain(rough_paths.iter()) {
+        check_file_exists(p)?;
+    }
+    check_file_exists(ao_path_tiles)?;
+    check_file_exists(disp_path_tiles)?;
+
+    // 2. Load Albedo Maps & Generate Mips
+    progress_fn(0.15, "Loading 2K Albedo Color textures (Tiles, Gold, Copper)...");
+    let mut albedo_mips = Vec::new();
+    for (i, path) in albedo_paths.iter().enumerate() {
+        let img = image::open(path)
+            .map_err(|e| format!("Failed to decode albedo texture from '{}': {}", path, e))?;
+        progress_fn(0.20 + (i as f32) * 0.08, &format!("Generating mipmaps for {}", path));
+        albedo_mips.push(generate_mip_chain_rgba8(&img, mip_count));
+    }
+
+    // 3. Load Normal Maps & Renormalize Mips
+    progress_fn(0.45, "Loading 2K Tangent-Space NormalGL maps...");
+    let mut normal_mips = Vec::new();
+    for (i, path) in normal_paths.iter().enumerate() {
+        let img = image::open(path)
+            .map_err(|e| format!("Failed to decode normal texture from '{}': {}", path, e))?;
+        progress_fn(0.50 + (i as f32) * 0.08, &format!("Renormalizing tangent vectors for {}", path));
+        normal_mips.push(generate_mip_chain_normal(&img, mip_count));
+    }
+
+    // 4. Load ORM & Displacement (POM)
+    progress_fn(0.72, "Packing PBR ORM (AO, Roughness, Metalness, Displacement)...");
+    let ao_tiles = image::open(ao_path_tiles)
+        .map_err(|e| format!("Failed to open AO map '{}': {}", ao_path_tiles, e))?
+        .to_luma8();
+    let disp_tiles = image::open(disp_path_tiles)
+        .map_err(|e| format!("Failed to open displacement map '{}': {}", disp_path_tiles, e))?
+        .to_luma8();
+
+    let mut orm_mips = Vec::new();
+    for layer in 0..layers {
+        let rough_img = image::open(rough_paths[layer as usize])
+            .map_err(|e| format!("Failed to open roughness map '{}': {}", rough_paths[layer as usize], e))?
+            .to_luma8();
+
+        let mut orm_rgba = image::RgbaImage::new(width, height);
+        for y in 0..height {
+            for x in 0..width {
+                let r = rough_img.get_pixel(x, y)[0];
+                let (ao, metal, disp) = match layer {
+                    0 => {
+                        let ao_val = ao_tiles.get_pixel(x, y)[0];
+                        let disp_val = disp_tiles.get_pixel(x, y)[0];
+                        (ao_val, 0u8, disp_val)
+                    }
+                    1 => (255u8, 255u8, 128u8),
+                    2 => (255u8, 255u8, 128u8),
+                    _ => (255u8, 0u8, 128u8),
+                };
+                orm_rgba.put_pixel(x, y, image::Rgba([ao, r, metal, disp]));
+            }
+        }
+
+        let dyn_orm = DynamicImage::ImageRgba8(orm_rgba);
+        progress_fn(0.80 + (layer as f32) * 0.05, &format!("Generating ORM mip pyramid for layer {}", layer));
+        orm_mips.push(generate_mip_chain_rgba8(&dyn_orm, mip_count));
+    }
+
+    progress_fn(0.95, "Asset preparation complete!");
+
+    Ok(PbrTexturesData {
+        width,
+        height,
+        layers,
+        mip_count,
+        albedo_mips,
+        normal_mips,
+        orm_mips,
+    })
+}
+
 impl PbrTextures {
-    pub fn load(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let width = 2048u32;
-        let height = 2048u32;
-        let layers = 3u32; // 0: Tiles, 1: Gold, 2: Copper
-        let mip_count = 12u32; // 2048 down to 1
-
-        // 1. Load Albedo maps and build Mip Chain
-        let albedo_paths = [
-            "assets/Tiles/Tiles138_2K-JPG_Color.jpg",
-            "assets/Gold/Metal048C_2K-JPG_Color.jpg",
-            "assets/Brushed_Copper/Metal058A_2K-JPG_Color.jpg",
-        ];
-
-        let mut albedo_layer_chains = Vec::new();
-        for path in &albedo_paths {
-            let img = image::open(Path::new(path))
-                .unwrap_or_else(|e| panic!("Failed to load albedo texture from {}: {:?}", path, e));
-            albedo_layer_chains.push(generate_mip_chain_rgba8(&img, mip_count));
-        }
-
-        let albedo_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("PBR Albedo Texture Array (Filtered Mipmapped)"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        for level in 0..mip_count {
-            let (mip_w, mip_h, _) = albedo_layer_chains[0][level as usize];
-            let mut combined_mip_data = Vec::with_capacity((mip_w * mip_h * 4 * layers) as usize);
-            for layer in 0..layers as usize {
-                combined_mip_data.extend_from_slice(&albedo_layer_chains[layer][level as usize].2);
-            }
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &albedo_texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
+    /// Creates a lightweight 1x1 placeholder texture array for immediate pipeline startup
+    pub fn create_placeholder(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
+        let create_1x1_array = |color: [u8; 4], label: &'static str, format: wgpu::TextureFormat| -> wgpu::Texture {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 3,
                 },
-                &combined_mip_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * mip_w),
-                    rows_per_image: Some(mip_h),
-                },
-                wgpu::Extent3d {
-                    width: mip_w,
-                    height: mip_h,
-                    depth_or_array_layers: layers,
-                },
-            );
-        }
-
-        // 2. Load Normal maps and build Mip Chain
-        let normal_paths = [
-            "assets/Tiles/Tiles138_2K-JPG_NormalGL.jpg",
-            "assets/Gold/Metal048C_2K-JPG_NormalGL.jpg",
-            "assets/Brushed_Copper/Metal058A_2K-JPG_NormalGL.jpg",
-        ];
-
-        let mut normal_layer_chains = Vec::new();
-        for path in &normal_paths {
-            let img = image::open(Path::new(path))
-                .unwrap_or_else(|e| panic!("Failed to load normal texture from {}: {:?}", path, e));
-            normal_layer_chains.push(generate_mip_chain_normal(&img, mip_count));
-        }
-
-        let normal_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("PBR Normal Texture Array (Filtered Mipmapped)"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        for level in 0..mip_count {
-            let (mip_w, mip_h, _) = normal_layer_chains[0][level as usize];
-            let mut combined_mip_data = Vec::with_capacity((mip_w * mip_h * 4 * layers) as usize);
-            for layer in 0..layers as usize {
-                combined_mip_data.extend_from_slice(&normal_layer_chains[layer][level as usize].2);
-            }
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &normal_texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &combined_mip_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * mip_w),
-                    rows_per_image: Some(mip_h),
-                },
-                wgpu::Extent3d {
-                    width: mip_w,
-                    height: mip_h,
-                    depth_or_array_layers: layers,
-                },
-            );
-        }
-
-        // 3. Load ORM (AO = R, Roughness = G, Metalness = B) and build Mip Chain
-        let orm_files = [
-            (
-                Some("assets/Tiles/Tiles138_2K-JPG_AmbientOcclusion.jpg"),
-                "assets/Tiles/Tiles138_2K-JPG_Roughness.jpg",
-                None, // Tiles metalness is 0.0
-                Some("assets/Tiles/Tiles138_2K-JPG_Displacement.jpg"), // Height / Displacement
-            ),
-            (
-                None,
-                "assets/Gold/Metal048C_2K-JPG_Roughness.jpg",
-                Some("assets/Gold/Metal048C_2K-JPG_Metalness.jpg"),
-                None,
-            ),
-            (
-                None,
-                "assets/Brushed_Copper/Metal058A_2K-JPG_Roughness.jpg",
-                Some("assets/Brushed_Copper/Metal058A_2K-JPG_Metalness.jpg"),
-                None,
-            ),
-        ];
-
-        let mut orm_layer_chains = Vec::new();
-        for (ao_path, rough_path, metal_path, height_path) in &orm_files {
-            let rough_img = image::open(Path::new(rough_path))
-                .unwrap_or_else(|e| panic!("Failed to load roughness from {}: {:?}", rough_path, e))
-                .to_luma8();
-
-            let ao_img = ao_path.map(|p| {
-                image::open(Path::new(p))
-                    .unwrap_or_else(|e| panic!("Failed to load AO from {}: {:?}", p, e))
-                    .to_luma8()
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
             });
-
-            let metal_img = metal_path.map(|p| {
-                image::open(Path::new(p))
-                    .unwrap_or_else(|e| panic!("Failed to load metalness from {}: {:?}", p, e))
-                    .to_luma8()
-            });
-
-            let height_img = height_path.map(|p| {
-                image::open(Path::new(p))
-                    .unwrap_or_else(|e| panic!("Failed to load displacement from {}: {:?}", p, e))
-                    .to_luma8()
-            });
-
-            let mut orm_base = image::RgbaImage::new(width, height);
-            for y in 0..height {
-                for x in 0..width {
-                    let ao = match &ao_img {
-                        Some(img) => img.get_pixel(x, y)[0],
-                        None => 255,
-                    };
-                    let rough = rough_img.get_pixel(x, y)[0];
-                    let metal = match &metal_img {
-                        Some(img) => img.get_pixel(x, y)[0],
-                        None => 0, // Tiles metalness is 0.0
-                    };
-                    let height_val = match &height_img {
-                        Some(img) => img.get_pixel(x, y)[0],
-                        None => 255,
-                    };
-                    orm_base.put_pixel(x, y, image::Rgba([ao, rough, metal, height_val]));
-                }
+            for layer in 0..3 {
+                queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x: 0, y: 0, z: layer },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &color,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(4),
+                        rows_per_image: Some(1),
+                    },
+                    wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                );
             }
+            tex
+        };
 
-            let dyn_orm = DynamicImage::ImageRgba8(orm_base);
-            orm_layer_chains.push(generate_mip_chain_rgba8(&dyn_orm, mip_count));
-        }
+        let albedo_tex = create_1x1_array([180, 180, 180, 255], "Placeholder Albedo", wgpu::TextureFormat::Rgba8UnormSrgb);
+        let normal_tex = create_1x1_array([128, 128, 255, 255], "Placeholder Normal", wgpu::TextureFormat::Rgba8Unorm);
+        let orm_tex = create_1x1_array([255, 128, 0, 128], "Placeholder ORM", wgpu::TextureFormat::Rgba8Unorm);
 
-        let orm_texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("PBR ORM Texture Array (Filtered Mipmapped)"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: layers,
-            },
-            mip_level_count: mip_count,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
+        let albedo_view = albedo_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
         });
-
-        for level in 0..mip_count {
-            let (mip_w, mip_h, _) = orm_layer_chains[0][level as usize];
-            let mut combined_mip_data = Vec::with_capacity((mip_w * mip_h * 4 * layers) as usize);
-            for layer in 0..layers as usize {
-                combined_mip_data.extend_from_slice(&orm_layer_chains[layer][level as usize].2);
-            }
-
-            queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &orm_texture,
-                    mip_level: level,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &combined_mip_data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(4 * mip_w),
-                    rows_per_image: Some(mip_h),
-                },
-                wgpu::Extent3d {
-                    width: mip_w,
-                    height: mip_h,
-                    depth_or_array_layers: layers,
-                },
-            );
-        }
-
-        let albedo_view = albedo_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("PBR Albedo View"),
+        let normal_view = normal_tex.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        let orm_view = orm_tex.create_view(&wgpu::TextureViewDescriptor {
             dimension: Some(wgpu::TextureViewDimension::D2Array),
             ..Default::default()
         });
 
-        let normal_view = normal_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("PBR Normal View"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        let (s_tri, s_bi, s_near) = Self::create_samplers(device);
+        let bind_group_layout = Self::create_layout(device);
+        let bind_group = Self::create_bind_group(
+            device,
+            &bind_group_layout,
+            &albedo_view,
+            &normal_view,
+            &orm_view,
+            &s_tri,
+        );
 
-        let orm_view = orm_texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("PBR ORM View"),
-            dimension: Some(wgpu::TextureViewDimension::D2Array),
-            ..Default::default()
-        });
+        Self {
+            bind_group_layout,
+            bind_group,
+            sampler_trilinear: s_tri,
+            sampler_bilinear: s_bi,
+            sampler_nearest: s_near,
+            current_filter: TextureFilterMode::Trilinear,
+            albedo_view,
+            normal_view,
+            orm_view,
+        }
+    }
 
-        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("PBR High-Quality Trilinear Filtered Sampler"),
+    fn create_samplers(device: &wgpu::Device) -> (wgpu::Sampler, wgpu::Sampler, wgpu::Sampler) {
+        let s_tri = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Trilinear Sampler"),
             address_mode_u: wgpu::AddressMode::Repeat,
             address_mode_v: wgpu::AddressMode::Repeat,
-            address_mode_w: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            lod_min_clamp: 0.0,
-            lod_max_clamp: mip_count as f32,
             ..Default::default()
         });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        let s_bi = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Bilinear Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        let s_near = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("Nearest Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+
+        (s_tri, s_bi, s_near)
+    }
+
+    fn create_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("PBR Textures Bind Group Layout"),
             entries: &[
                 wgpu::BindGroupLayoutEntry {
@@ -356,34 +418,126 @@ impl PbrTextures {
                     count: None,
                 },
             ],
-        });
+        })
+    }
 
-        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    fn create_bind_group(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        albedo_view: &wgpu::TextureView,
+        normal_view: &wgpu::TextureView,
+        orm_view: &wgpu::TextureView,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("PBR Textures Bind Group"),
-            layout: &bind_group_layout,
+            layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&albedo_view),
+                    resource: wgpu::BindingResource::TextureView(albedo_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&normal_view),
+                    resource: wgpu::BindingResource::TextureView(normal_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&orm_view),
+                    resource: wgpu::BindingResource::TextureView(orm_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&sampler),
+                    resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
-        });
+        })
+    }
 
-        Self {
-            bind_group_layout,
-            bind_group,
-        }
+    /// Uploads decoded PBR texture chains to the GPU and recreates bind groups
+    pub fn upload_data(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        data: &PbrTexturesData,
+    ) {
+        let upload_array = |label: &'static str, mips_per_layer: &[Vec<LayerMipLevel>], format: wgpu::TextureFormat| -> (wgpu::Texture, wgpu::TextureView) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d {
+                    width: data.width,
+                    height: data.height,
+                    depth_or_array_layers: data.layers,
+                },
+                mip_level_count: data.mip_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+
+            for (layer_idx, levels) in mips_per_layer.iter().enumerate() {
+                for (level_idx, mip) in levels.iter().enumerate() {
+                    queue.write_texture(
+                        wgpu::TexelCopyTextureInfo {
+                            texture: &tex,
+                            mip_level: level_idx as u32,
+                            origin: wgpu::Origin3d {
+                                x: 0,
+                                y: 0,
+                                z: layer_idx as u32,
+                            },
+                            aspect: wgpu::TextureAspect::All,
+                        },
+                        &mip.data,
+                        wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(4 * mip.width),
+                            rows_per_image: Some(mip.height),
+                        },
+                        wgpu::Extent3d {
+                            width: mip.width,
+                            height: mip.height,
+                            depth_or_array_layers: 1,
+                        },
+                    );
+                }
+            }
+
+            let view = tex.create_view(&wgpu::TextureViewDescriptor {
+                dimension: Some(wgpu::TextureViewDimension::D2Array),
+                ..Default::default()
+            });
+
+            (tex, view)
+        };
+
+        let (_albedo_tex, albedo_view) = upload_array("PBR Albedo Array (2K Mipmapped)", &data.albedo_mips, wgpu::TextureFormat::Rgba8UnormSrgb);
+        let (_normal_tex, normal_view) = upload_array("PBR Normal Array (2K Mipmapped)", &data.normal_mips, wgpu::TextureFormat::Rgba8Unorm);
+        let (_orm_tex, orm_view) = upload_array("PBR ORM Array (2K Mipmapped)", &data.orm_mips, wgpu::TextureFormat::Rgba8Unorm);
+
+        self.albedo_view = albedo_view;
+        self.normal_view = normal_view;
+        self.orm_view = orm_view;
+
+        self.apply_filter(device, self.current_filter);
+    }
+
+    pub fn apply_filter(&mut self, device: &wgpu::Device, filter_mode: TextureFilterMode) {
+        self.current_filter = filter_mode;
+        let sampler = match filter_mode {
+            TextureFilterMode::Trilinear => &self.sampler_trilinear,
+            TextureFilterMode::Bilinear => &self.sampler_bilinear,
+            TextureFilterMode::Nearest => &self.sampler_nearest,
+        };
+
+        self.bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.albedo_view,
+            &self.normal_view,
+            &self.orm_view,
+            sampler,
+        );
     }
 }

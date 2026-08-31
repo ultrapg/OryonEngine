@@ -6,8 +6,10 @@ struct CameraUniform {
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 
 struct LightUniform {
-    light_dir: vec4<f32>,
-    light_color: vec4<f32>,
+    light_dir: vec4<f32>,       // xyz: dir, w: shadows_enabled (1.0 or 0.0)
+    light_color: vec4<f32>,     // xyz: color, w: ambient_intensity
+    engine_config: vec4<f32>,   // x: aa_samples (1, 2, 4), y: pom_mode (0=off, 1=med, 2=high, 3=ultra), z: reflections_bounces (0, 1, 3), w: lod_bias (0.0 to 3.0)
+    screen_size: vec4<f32>,     // x: width, y: height, z: time, w: unused
 };
 @group(1) @binding(0) var<uniform> light: LightUniform;
 
@@ -58,89 +60,76 @@ struct HitRecord {
 
 fn intersect_aabb(ray_origin: vec3<f32>, ray_dir: vec3<f32>, box_min: vec3<f32>, box_max: vec3<f32>) -> HitRecord {
     var hit: HitRecord; hit.dist = -1.0;
-    hit.box_min = box_min; hit.box_max = box_max;
-    let inv_dir = 1.0 / ray_dir;
-    let t0 = (box_min - ray_origin) * inv_dir; let t1 = (box_max - ray_origin) * inv_dir;
-    let tmin = min(t0, t1); let tmax = max(t0, t1);
-    let tnear = max(max(tmin.x, tmin.y), tmin.z); let tfar = min(min(tmax.x, tmax.y), tmax.z);
-    
-    if (tnear > tfar || tfar < 0.0) { return hit; }
-    
-    let t = select(tfar, tnear, tnear > 0.0);
-    hit.dist = t;
-    let p = ray_origin + ray_dir * t;
-    let c = (box_min + box_max) * 0.5; let p_local = p - c; let d = abs(box_max - box_min) * 0.5;
-    let bias = 1.0001; 
-    if (abs(p_local.x) > d.x / bias) { hit.normal = vec3<f32>(sign(p_local.x), 0.0, 0.0); } 
-    else if (abs(p_local.y) > d.y / bias) { hit.normal = vec3<f32>(0.0, sign(p_local.y), 0.0); } 
-    else { hit.normal = vec3<f32>(0.0, 0.0, sign(p_local.z)); }
+    let inv_d = 1.0 / ray_dir;
+    let t0 = (box_min - ray_origin) * inv_d;
+    let t1 = (box_max - ray_origin) * inv_d;
+    let tmin = min(t0, t1);
+    let tmax = max(t0, t1);
+    let t_enter = max(max(tmin.x, tmin.y), tmin.z);
+    let t_exit = min(min(tmax.x, tmax.y), tmax.z);
+
+    if (t_enter > t_exit || t_exit < 0.0) { return hit; }
+    hit.dist = select(t_enter, t_exit, t_enter < 0.0);
+    if (hit.dist < 0.0) { return hit; }
+
+    let p = ray_origin + ray_dir * hit.dist;
+    let eps = 0.0008;
+    if (abs(p.x - box_min.x) < eps) { hit.normal = vec3<f32>(-1.0, 0.0, 0.0); }
+    else if (abs(p.x - box_max.x) < eps) { hit.normal = vec3<f32>(1.0, 0.0, 0.0); }
+    else if (abs(p.y - box_min.y) < eps) { hit.normal = vec3<f32>(0.0, -1.0, 0.0); }
+    else if (abs(p.y - box_max.y) < eps) { hit.normal = vec3<f32>(0.0, 1.0, 0.0); }
+    else if (abs(p.z - box_min.z) < eps) { hit.normal = vec3<f32>(0.0, 0.0, -1.0); }
+    else { hit.normal = vec3<f32>(0.0, 0.0, 1.0); }
     return hit;
 }
 
-fn map(ro: vec3<f32>, rd: vec3<f32>, max_dist: f32) -> HitRecord {
+fn map(ray_origin: vec3<f32>, ray_dir: vec3<f32>, max_dist: f32) -> HitRecord {
     var closest: HitRecord; closest.dist = max_dist;
-    let num_boxes = arrayLength(&boxes);
-    for (var i = 0u; i < num_boxes; i = i + 1u) {
-        let box = boxes[i];
-        let hit = intersect_aabb(ro, rd, box.min.xyz, box.max.xyz);
+    let count = arrayLength(&boxes);
+    for (var i = 0u; i < count; i++) {
+        let b = boxes[i];
+        let hit = intersect_aabb(ray_origin, ray_dir, b.min.xyz, b.max.xyz);
         if (hit.dist > 0.0 && hit.dist < closest.dist) {
             closest = hit;
-            closest.color = box.color.rgb;
-            closest.mat_id = u32(box.material.w + 0.5);
+            closest.color = b.color.rgb;
+            closest.mat_id = u32(b.material.w);
+            closest.box_min = b.min.xyz;
+            closest.box_max = b.max.xyz;
         }
     }
-    if (closest.dist == max_dist) { closest.dist = -1.0; }
+    if (closest.dist >= max_dist) { closest.dist = -1.0; }
     return closest;
 }
 
-fn get_sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
-    let light_direction = normalize(light.light_dir.xyz);
-    let sun_height = clamp(light_direction.y, 0.0, 1.0);
-    
-    let zenith_color = mix(vec3<f32>(0.02, 0.05, 0.15), vec3<f32>(0.12, 0.38, 0.85), pow(sun_height, 0.6));
-    let horizon_color = mix(vec3<f32>(0.95, 0.45, 0.15), vec3<f32>(0.65, 0.80, 0.95), pow(sun_height, 0.4));
-    let ground_haze = mix(vec3<f32>(0.1, 0.05, 0.02), vec3<f32>(0.35, 0.45, 0.55), sun_height);
+const PI: f32 = 3.14159265359;
 
-    let altitude = clamp(ray_dir.y, 0.0, 1.0);
-    var sky = mix(horizon_color, zenith_color, pow(altitude, 0.45));
-    if (ray_dir.y < 0.0) {
-        sky = mix(horizon_color, ground_haze, clamp(-ray_dir.y * 3.0, 0.0, 1.0));
-    }
-
-    let sun_dot = max(dot(ray_dir, light_direction), 0.0);
-    let sun_disc = smoothstep(0.9992, 0.9998, sun_dot) * 35.0;
-    let sun_corona = pow(sun_dot, 16.0) * 1.5;
-    let sun_glare = pow(sun_dot, 6.0) * 0.6;
-    let sun_color = mix(vec3<f32>(1.0, 0.5, 0.2), vec3<f32>(1.0, 0.96, 0.88), sun_height);
-
-    let total_sun = (sun_disc + sun_corona + sun_glare) * sun_color * light.light_color.rgb;
-    let sky_intensity = max(light.light_color.a, 0.12);
-
-    return sky * sky_intensity + total_sun * sun_height;
+fn distribution_ggx(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let NdotH = max(dot(N, H), 0.0);
+    let NdotH2 = NdotH * NdotH;
+    let denom = (NdotH2 * (a2 - 1.0) + 1.0);
+    return a2 / (PI * denom * denom + 0.0000001);
 }
 
-const PI: f32 = 3.14159265359;
+fn geometry_schlick_ggx(NdotV: f32, roughness: f32) -> f32 {
+    let r = (roughness + 1.0);
+    let k = (r * r) / 8.0;
+    return NdotV / (NdotV * (1.0 - k) + k);
+}
+
+fn geometry_smith(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
+    let NdotV = max(dot(N, V), 0.0);
+    let NdotL = max(dot(N, L), 0.0);
+    return geometry_schlick_ggx(NdotV, roughness) * geometry_schlick_ggx(NdotL, roughness);
+}
+
 fn fresnel_schlick(cos_theta: f32, F0: vec3<f32>) -> vec3<f32> {
     return F0 + (1.0 - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
+
 fn fresnel_schlick_roughness(cos_theta: f32, F0: vec3<f32>, roughness: f32) -> vec3<f32> {
     return F0 + (max(vec3<f32>(1.0 - roughness), F0) - F0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
-}
-fn distribution_ggx(N: vec3<f32>, H: vec3<f32>, roughness: f32) -> f32 {
-    let a = roughness * roughness; let a2 = a * a;
-    let NdotH = max(dot(N, H), 0.0); let NdotH2 = NdotH * NdotH;
-    let num = a2; let denom = (NdotH2 * (a2 - 1.0) + 1.0);
-    return num / (PI * denom * denom);
-}
-fn geometry_schlick_ggx(NdotV: f32, roughness: f32) -> f32 {
-    let r = (roughness + 1.0); let k = (r * r) / 8.0;
-    let num = NdotV; let denom = NdotV * (1.0 - k) + k;
-    return num / denom;
-}
-fn geometry_smith(N: vec3<f32>, V: vec3<f32>, L: vec3<f32>, roughness: f32) -> f32 {
-    let ggx2 = geometry_schlick_ggx(max(dot(N, V), 0.0), roughness);
-    let ggx1 = geometry_schlick_ggx(max(dot(N, L), 0.0), roughness);
-    return ggx1 * ggx2;
 }
 
 fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
@@ -148,52 +137,74 @@ fn tonemap_aces(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Parallax Occlusion Mapping (POM) for Deep Physical Tile Grooves
-fn parallax_occlusion_mapping(base_uv: vec2<f32>, view_dir_tangent: vec3<f32>, height_scale: f32, mat_id: u32) -> vec2<f32> {
-    let min_layers = 12.0;
-    let max_layers = 28.0;
-    let num_layers = mix(max_layers, min_layers, clamp(abs(view_dir_tangent.z), 0.0, 1.0));
+fn get_sky_color(ray_dir: vec3<f32>) -> vec3<f32> {
+    let sun_dir = normalize(-light.light_dir.xyz);
+    let sun_cos = max(dot(ray_dir, sun_dir), 0.0);
+    let sun_disk = pow(sun_cos, 1200.0) * 8.0 + pow(sun_cos, 64.0) * 0.8;
     
+    let horizon_blend = clamp(ray_dir.y * 2.5, 0.0, 1.0);
+    let zenith_color = vec3<f32>(0.08, 0.28, 0.65);
+    let horizon_color = vec3<f32>(0.65, 0.78, 0.92);
+    let ground_color = vec3<f32>(0.12, 0.14, 0.18);
+    
+    var sky = mix(horizon_color, zenith_color, horizon_blend);
+    if (ray_dir.y < 0.0) {
+        sky = mix(horizon_color, ground_color, clamp(-ray_dir.y * 4.0, 0.0, 1.0));
+    }
+    return sky + vec3<f32>(1.0, 0.92, 0.82) * sun_disk;
+}
+
+/// Real-time Raytraced Parallax Occlusion Mapping (POM)
+fn parallax_occlusion_mapping(tex_coords: vec2<f32>, view_dir_tangent: vec3<f32>, height_scale: f32, layer_idx: u32, pom_mode: f32) -> vec2<f32> {
+    if (pom_mode < 0.5) {
+        return tex_coords;
+    }
+
+    let min_layers = select(4.0, select(8.0, 12.0, pom_mode > 2.5), pom_mode > 1.5);
+    let max_layers = select(8.0, select(16.0, 28.0, pom_mode > 2.5), pom_mode > 1.5);
+    
+    let num_layers = mix(max_layers, min_layers, max(abs(view_dir_tangent.z), 0.0));
     let layer_depth = 1.0 / num_layers;
     var current_layer_depth = 0.0;
     
-    let p = view_dir_tangent.xy * height_scale;
-    let delta_uv = p / num_layers;
+    let p = view_dir_tangent.xy / max(abs(view_dir_tangent.z), 0.001) * height_scale;
+    let delta_tex_coords = p / num_layers;
     
-    var current_uv = base_uv;
-    var current_depth_map_val = 1.0 - textureSample(t_orm, s_sampler, current_uv, mat_id).a;
+    var current_tex_coords = tex_coords;
+    var current_depth_map_val = 1.0 - textureSampleBias(t_orm, s_sampler, current_tex_coords, layer_idx, light.engine_config.w).a;
     
-    for (var i = 0; i < 28; i++) {
-        if (f32(i) >= num_layers || current_layer_depth >= current_depth_map_val) {
-            break;
-        }
-        current_uv -= delta_uv;
-        current_depth_map_val = 1.0 - textureSample(t_orm, s_sampler, current_uv, mat_id).a;
+    var i = 0.0;
+    while (current_layer_depth < current_depth_map_val && i < num_layers) {
+        current_tex_coords -= delta_tex_coords;
+        current_depth_map_val = 1.0 - textureSampleBias(t_orm, s_sampler, current_tex_coords, layer_idx, light.engine_config.w).a;
         current_layer_depth += layer_depth;
+        i += 1.0;
     }
     
-    // Parallax Interpolation for smooth sub-sample precision
-    let prev_uv = current_uv + delta_uv;
+    // Sub-layer Interpolation for smooth surface continuity
+    let prev_tex_coords = current_tex_coords + delta_tex_coords;
     let after_depth = current_depth_map_val - current_layer_depth;
-    let prev_depth_map_val = 1.0 - textureSample(t_orm, s_sampler, prev_uv, mat_id).a;
-    let before_depth = prev_depth_map_val - (current_layer_depth - layer_depth);
+    let prev_orm_depth = 1.0 - textureSampleBias(t_orm, s_sampler, prev_tex_coords, layer_idx, light.engine_config.w).a;
+    let before_depth = prev_orm_depth - current_layer_depth + layer_depth;
     
-    let weight = after_depth / (after_depth - before_depth + 0.0001);
-    return mix(current_uv, prev_uv, weight);
+    let weight = after_depth / (after_depth - before_depth + 0.00001);
+    return prev_tex_coords * weight + current_tex_coords * (1.0 - weight);
 }
 
-// Single Ray Radiance Evaluation Function
-fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
-    var ro = ray_ro;
-    var rd = ray_rd;
-    var final_color = vec3<f32>(0.0);
+fn trace_ray(ray_origin: vec3<f32>, ray_dir: vec3<f32>) -> vec3<f32> {
+    var ro = ray_origin;
+    var rd = ray_dir;
     var throughput = vec3<f32>(1.0);
-    let L = normalize(light.light_dir.xyz);
-    let radiance = light.light_color.rgb * 6.5;
-
-    for (var bounce = 0; bounce < 3; bounce++) {
-        let hit = map(ro, rd, 1000.0);
-        
+    var final_color = vec3<f32>(0.0);
+    
+    let L = normalize(-light.light_dir.xyz);
+    let radiance = light.light_color.rgb * 4.2;
+    let max_bounces = u32(light.engine_config.z);
+    let pom_mode = light.engine_config.y;
+    let lod_bias = light.engine_config.w;
+    
+    for (var bounce = 0u; bounce <= max_bounces; bounce++) {
+        let hit = map(ro, rd, 120.0);
         if (hit.dist < 0.0) {
             final_color += throughput * get_sky_color(rd);
             break;
@@ -203,7 +214,7 @@ fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
         var geom_N = hit.normal;
         let V = -rd;
         
-        // --- 1. Compute Tangent Basis & UVs with Seamless Cube Mapping ---
+        // --- 1. Compute Tangent Basis & UVs ---
         var uv = vec2<f32>(0.0);
         var T = vec3<f32>(1.0, 0.0, 0.0);
         var B = vec3<f32>(0.0, 0.0, 1.0);
@@ -213,14 +224,13 @@ fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
         let local_p = hit_pos - b_center;
         
         if (hit.mat_id == 0u) {
-            // Ground Platform Tiles (2x2 units per tile repeat)
+            // Ground Platform Tiles
             uv = hit_pos.xz * 0.25;
             T = vec3<f32>(1.0, 0.0, 0.0);
             B = vec3<f32>(0.0, 0.0, 1.0);
             
-            // Tangent-space view direction for POM
             let v_tangent = vec3<f32>(dot(V, T), dot(V, B), dot(V, geom_N));
-            uv = parallax_occlusion_mapping(uv, normalize(v_tangent), 0.045, 0u);
+            uv = parallax_occlusion_mapping(uv, normalize(v_tangent), 0.045, 0u, pom_mode);
         } else {
             // Gold & Copper Cubes
             if (abs(geom_N.y) > 0.5) {
@@ -238,12 +248,11 @@ fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
             }
         }
         
-        // --- 2. Trilinear Mipmapped Texture Sampling ---
-        let tex_albedo = textureSample(t_albedo, s_sampler, uv, hit.mat_id).rgb;
-        var tex_norm_raw = textureSample(t_normal, s_sampler, uv, hit.mat_id).rgb * 2.0 - 1.0;
-        let tex_orm = textureSample(t_orm, s_sampler, uv, hit.mat_id);
+        // --- 2. Texture Sampling with dynamic LOD bias ---
+        let tex_albedo = textureSampleBias(t_albedo, s_sampler, uv, hit.mat_id, lod_bias).rgb;
+        var tex_norm_raw = textureSampleBias(t_normal, s_sampler, uv, hit.mat_id, lod_bias).rgb * 2.0 - 1.0;
+        let tex_orm = textureSampleBias(t_orm, s_sampler, uv, hit.mat_id, lod_bias);
         
-        // Enhanced PBR Depth: Stronger normal depth on Tiles
         if (hit.mat_id == 0u) {
             tex_norm_raw = vec3<f32>(tex_norm_raw.xy * 2.6, tex_norm_raw.z);
         } else if (hit.mat_id == 1u) {
@@ -253,7 +262,6 @@ fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
         }
 
         let albedo = tex_albedo;
-        // Deepened Crevice AO for Tiles
         let ao = select(tex_orm.r, pow(tex_orm.r, 2.0), hit.mat_id == 0u);
         let roughness = clamp(tex_orm.g, 0.04, 1.0);
         let metallic = tex_orm.b;
@@ -277,7 +285,7 @@ fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
         var kD = vec3<f32>(1.0) - kS;
         kD = kD * (1.0 - metallic);
         
-        // Raytraced Contact Soft Shadows
+        // Raytraced Soft Shadows
         var shadow = 1.0;
         if (light.light_dir.w > 0.5 && NdotL > 0.0) {
             let shadow_hit = map(hit_pos + geom_N * 0.01, L, 1000.0);
@@ -292,7 +300,7 @@ fn trace_ray(ray_ro: vec3<f32>, ray_rd: vec3<f32>) -> vec3<f32> {
         final_color += throughput * (ambient_sky + direct);
         
         // Secondary Raytraced Specular Reflection
-        if (metallic > 0.0 || roughness < 0.85) {
+        if (bounce < max_bounces && (metallic > 0.0 || roughness < 0.85)) {
             rd = reflect(-V, N);
             ro = hit_pos + geom_N * 0.01;
             let F_env = fresnel_schlick_roughness(NdotV, F0, roughness);
@@ -309,8 +317,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let clip_to_world = camera.inv_view_proj;
     let ro = camera.camera_pos.xyz;
     
-    // --- 4-Sample Rotated Grid Subpixel Anti-Aliasing (RGSS AA) ---
-    let screen_dim = vec2<f32>(1920.0, 1080.0);
+    let screen_dim = max(light.screen_size.xy, vec2<f32>(800.0, 600.0));
     let pixel_step = 2.0 / screen_dim;
     
     let subpixel_offsets = array<vec2<f32>, 4>(
@@ -321,29 +328,48 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     );
     
     var accumulated_hdr = vec3<f32>(0.0);
+    let sample_count = u32(light.engine_config.x);
     
-    for (var s = 0; s < 4; s++) {
-        let jittered_ndc = in.ndc_pos + subpixel_offsets[s] * pixel_step;
-        let ndc = vec4<f32>(jittered_ndc.x, jittered_ndc.y, 1.0, 1.0);
+    if (sample_count <= 1u) {
+        let ndc = vec4<f32>(in.ndc_pos.x, in.ndc_pos.y, 1.0, 1.0);
         var world_target = clip_to_world * ndc;
         world_target /= world_target.w;
         let rd = normalize(world_target.xyz - ro);
-        
-        accumulated_hdr += trace_ray(ro, rd);
+        accumulated_hdr = trace_ray(ro, rd);
+    } else if (sample_count == 2u) {
+        for (var s = 0; s < 2; s++) {
+            let jittered_ndc = in.ndc_pos + subpixel_offsets[s * 2] * pixel_step;
+            let ndc = vec4<f32>(jittered_ndc.x, jittered_ndc.y, 1.0, 1.0);
+            var world_target = clip_to_world * ndc;
+            world_target /= world_target.w;
+            let rd = normalize(world_target.xyz - ro);
+            accumulated_hdr += trace_ray(ro, rd);
+        }
+        accumulated_hdr *= 0.5;
+    } else {
+        for (var s = 0; s < 4; s++) {
+            let jittered_ndc = in.ndc_pos + subpixel_offsets[s] * pixel_step;
+            let ndc = vec4<f32>(jittered_ndc.x, jittered_ndc.y, 1.0, 1.0);
+            var world_target = clip_to_world * ndc;
+            world_target /= world_target.w;
+            let rd = normalize(world_target.xyz - ro);
+            accumulated_hdr += trace_ray(ro, rd);
+        }
+        accumulated_hdr *= 0.25;
     }
     
-    let avg_hdr = accumulated_hdr * 0.25;
-    
     // --- Post-Processing ---
-    var hdr_color = avg_hdr * 1.15;
+    var hdr_color = accumulated_hdr * 1.15;
     var ldr_color = tonemap_aces(hdr_color);
     
     let uv = in.ndc_pos * 0.5;
     let vignette = 1.0 - dot(uv, uv) * 0.30;
     ldr_color *= clamp(vignette, 0.0, 1.0);
     
-    let gamma = pow(ldr_color, vec3<f32>(1.0 / 2.2));
+    // The surface format is sRGB, so we should NOT manually gamma correct here.
+    // Doing so results in double-gamma (washed out colors).
+    let final_color = ldr_color;
     let dither = (hash2(in.clip_position.xy) - 0.5) / 255.0;
     
-    return vec4<f32>(gamma + dither, 1.0);
+    return vec4<f32>(final_color + dither, 1.0);
 }

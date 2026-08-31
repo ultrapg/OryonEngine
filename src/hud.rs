@@ -1,10 +1,113 @@
-
-
+use crate::audio::AudioVolume;
 use crate::font;
+use crate::texture::{TextureFilterMode, TextureResolution};
 use bytemuck::{Pod, Zeroable};
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use wgpu::util::DeviceExt;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AntiAliasingMode {
+    Off,
+    Samples2,
+    Samples4Rgss,
+}
+
+impl AntiAliasingMode {
+    pub fn samples_f32(&self) -> f32 {
+        match self {
+            AntiAliasingMode::Off => 1.0,
+            AntiAliasingMode::Samples2 => 2.0,
+            AntiAliasingMode::Samples4Rgss => 4.0,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            AntiAliasingMode::Off => "OFF (1x)",
+            AntiAliasingMode::Samples2 => "2x AA",
+            AntiAliasingMode::Samples4Rgss => "4x RGSS AA",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            AntiAliasingMode::Samples4Rgss => AntiAliasingMode::Samples2,
+            AntiAliasingMode::Samples2 => AntiAliasingMode::Off,
+            AntiAliasingMode::Off => AntiAliasingMode::Samples4Rgss,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PomMode {
+    Off,
+    Medium,
+    High,
+    Ultra,
+}
+
+impl PomMode {
+    pub fn as_f32(&self) -> f32 {
+        match self {
+            PomMode::Off => 0.0,
+            PomMode::Medium => 1.0,
+            PomMode::High => 2.0,
+            PomMode::Ultra => 3.0,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            PomMode::Off => "OFF",
+            PomMode::Medium => "MED (8 STEPS)",
+            PomMode::High => "HIGH (16 STEPS)",
+            PomMode::Ultra => "ULTRA (28 STEPS)",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            PomMode::Ultra => PomMode::High,
+            PomMode::High => PomMode::Medium,
+            PomMode::Medium => PomMode::Off,
+            PomMode::Off => PomMode::Ultra,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReflectionsMode {
+    Off,
+    SingleBounce,
+    MultiBounce,
+}
+
+impl ReflectionsMode {
+    pub fn as_f32(&self) -> f32 {
+        match self {
+            ReflectionsMode::Off => 0.0,
+            ReflectionsMode::SingleBounce => 1.0,
+            ReflectionsMode::MultiBounce => 3.0,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            ReflectionsMode::Off => "OFF",
+            ReflectionsMode::SingleBounce => "1 BOUNCE",
+            ReflectionsMode::MultiBounce => "3 BOUNCES (MULTI)",
+        }
+    }
+
+    pub fn next(&self) -> Self {
+        match self {
+            ReflectionsMode::MultiBounce => ReflectionsMode::SingleBounce,
+            ReflectionsMode::SingleBounce => ReflectionsMode::Off,
+            ReflectionsMode::Off => ReflectionsMode::MultiBounce,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FpsCap {
@@ -57,17 +160,39 @@ pub struct EngineSettings {
     pub vsync: bool,
     pub fps_cap: FpsCap,
     pub shadows: bool,
+    pub audio_volume: AudioVolume,
+    pub texture_res: TextureResolution,
+    pub texture_filter: TextureFilterMode,
+    pub anti_aliasing: AntiAliasingMode,
+    pub pom_mode: PomMode,
+    pub reflections_mode: ReflectionsMode,
 }
 
 impl Default for EngineSettings {
     fn default() -> Self {
         Self {
             show_fps_hud: false,
-            vsync: false,           // Default: VSync OFF
-            fps_cap: FpsCap::Fps60, // Default: FPS Cap at 60
-            shadows: true,          // Default: Shadows ON
+            vsync: false,
+            fps_cap: FpsCap::Fps60,
+            shadows: true,
+            audio_volume: AudioVolume::Vol75,
+            texture_res: TextureResolution::Full2K,
+            texture_filter: TextureFilterMode::Trilinear,
+            anti_aliasing: AntiAliasingMode::Samples4Rgss,
+            pom_mode: PomMode::Ultra,
+            reflections_mode: ReflectionsMode::MultiBounce,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub enum LoadingStage {
+    Loading {
+        progress: f32,
+        status: String,
+    },
+    Ready,
+    Error(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +212,12 @@ pub enum MenuAction {
     ToggleVsync,
     CycleFpsCap,
     ToggleShadows,
+    CycleAudioVolume,
+    CycleTextureResolution,
+    CycleTextureFilter,
+    CycleAntiAliasing,
+    CyclePomMode,
+    CycleReflections,
     Quit,
 }
 
@@ -146,13 +277,9 @@ impl FpsTracker {
     }
 
     pub fn update(&mut self, dt: f32) {
-        if dt <= 0.0 {
-            return;
-        }
-
+        if dt <= 0.0 { return; }
         self.frame_times.push_back(dt);
 
-        // Keep rolling window within max_history_duration
         let mut total_time: f32 = self.frame_times.iter().sum();
         while total_time > self.max_history_duration && self.frame_times.len() > 10 {
             if let Some(front) = self.frame_times.pop_front() {
@@ -160,18 +287,14 @@ impl FpsTracker {
             }
         }
 
-        // Instantaneous FPS
         self.current_fps = 1.0 / dt;
 
-        // Update statistics periodically (every 100ms) for clean readability
         if self.last_stat_update.elapsed() >= Duration::from_millis(100) && !self.frame_times.is_empty() {
             self.last_stat_update = Instant::now();
-
             let count = self.frame_times.len() as f32;
             let sum_dt: f32 = self.frame_times.iter().sum();
             self.avg_fps = if sum_dt > 0.0 { count / sum_dt } else { 0.0 };
 
-            // 1% Low FPS Calculation
             let mut sorted: Vec<f32> = self.frame_times.iter().copied().collect();
             sorted.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -271,9 +394,8 @@ impl HudRenderer {
         });
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("HUD Shader"),
-            source: wgpu::ShaderSource::Wgsl(
-                r#"
+            label: Some("HUD Shader Module"),
+            source: wgpu::ShaderSource::Wgsl(r#"
                 struct VertexInput {
                     @location(0) position: vec2<f32>,
                     @location(1) tex_coords: vec2<f32>,
@@ -287,33 +409,26 @@ impl HudRenderer {
                 };
 
                 @vertex
-                fn vs_main(model: VertexInput) -> VertexOutput {
+                fn vs_main(in: VertexInput) -> VertexOutput {
                     var out: VertexOutput;
-                    out.clip_position = vec4<f32>(model.position, 0.0, 1.0);
-                    out.tex_coords = model.tex_coords;
-                    out.color = model.color;
+                    out.clip_position = vec4<f32>(in.position, 0.0, 1.0);
+                    out.tex_coords = in.tex_coords;
+                    out.color = in.color;
                     return out;
                 }
 
-                @group(0) @binding(0)
-                var font_texture: texture_2d<f32>;
-                @group(0) @binding(1)
-                var font_sampler: sampler;
+                @group(0) @binding(0) var t_font: texture_2d<f32>;
+                @group(0) @binding(1) var s_font: sampler;
 
                 @fragment
                 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
                     if (in.tex_coords.x < 0.0) {
                         return in.color;
                     }
-                    let alpha = textureSample(font_texture, font_sampler, in.tex_coords).r;
-                    if (alpha < 0.05) {
-                        discard;
-                    }
+                    let alpha = textureSample(t_font, s_font, in.tex_coords).r;
                     return vec4<f32>(in.color.rgb, in.color.a * alpha);
                 }
-                "#
-                .into(),
-            ),
+            "#.into()),
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -347,8 +462,8 @@ impl HudRenderer {
                 strip_index_format: None,
                 front_face: wgpu::FrontFace::Ccw,
                 cull_mode: None,
-                polygon_mode: wgpu::PolygonMode::Fill,
                 unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
                 conservative: false,
             },
             depth_stencil: None,
@@ -360,19 +475,19 @@ impl HudRenderer {
             cache: None,
         });
 
-        let initial_vert_cap = 2048;
-        let initial_idx_cap = 3072;
+        let initial_vert_cap = 4096;
+        let initial_idx_cap = 8192;
 
         let vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HUD Vertex Buffer"),
-            size: (initial_vert_cap * std::mem::size_of::<HudVertex>()) as u64,
+            size: (initial_vert_cap * std::mem::size_of::<HudVertex>()) as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
 
         let index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HUD Index Buffer"),
-            size: (initial_idx_cap * std::mem::size_of::<u16>()) as u64,
+            size: (initial_idx_cap * std::mem::size_of::<u16>()) as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -424,32 +539,42 @@ impl HudRenderer {
                 }
             }
             MenuState::SettingsMenu => {
-                let card_h = 390.0;
+                let card_h = 560.0;
                 let card_y = cy - card_h / 2.0;
 
-                let row1_y = card_y + 76.0;
-                let row2_y = card_y + 120.0;
-                let row3_y = card_y + 164.0;
-                let row4_y = card_y + 208.0;
+                let btn_right_x = cx + 15.0;
+                let btn_right_w = 210.0;
+                let btn_right_h = 30.0;
 
-                let btn_right_x = cx + 10.0;
-                let btn_right_w = 150.0;
-                let btn_right_h = 34.0;
+                let start_row_y = card_y + 60.0;
+                let row_spacing = 38.0;
+
+                let row_actions = [
+                    MenuAction::ToggleFpsHud,
+                    MenuAction::ToggleVsync,
+                    MenuAction::CycleFpsCap,
+                    MenuAction::ToggleShadows,
+                    MenuAction::CycleAudioVolume,
+                    MenuAction::CycleTextureResolution,
+                    MenuAction::CycleTextureFilter,
+                    MenuAction::CycleAntiAliasing,
+                    MenuAction::CyclePomMode,
+                    MenuAction::CycleReflections,
+                ];
+
+                for (i, action) in row_actions.iter().enumerate() {
+                    let ry = start_row_y + (i as f32) * row_spacing;
+                    if point_in_rect(mouse_x, mouse_y, btn_right_x, ry, btn_right_w, btn_right_h) {
+                        return *action;
+                    }
+                }
 
                 let back_x = cx - 130.0;
-                let back_y = card_y + 280.0;
+                let back_y = card_y + card_h - 60.0;
                 let back_w = 260.0;
                 let back_h = 42.0;
 
-                if point_in_rect(mouse_x, mouse_y, btn_right_x, row1_y, btn_right_w, btn_right_h) {
-                    MenuAction::ToggleFpsHud
-                } else if point_in_rect(mouse_x, mouse_y, btn_right_x, row2_y, btn_right_w, btn_right_h) {
-                    MenuAction::ToggleVsync
-                } else if point_in_rect(mouse_x, mouse_y, btn_right_x, row3_y, btn_right_w, btn_right_h) {
-                    MenuAction::CycleFpsCap
-                } else if point_in_rect(mouse_x, mouse_y, btn_right_x, row4_y, btn_right_w, btn_right_h) {
-                    MenuAction::ToggleShadows
-                } else if point_in_rect(mouse_x, mouse_y, back_x, back_y, back_w, back_h) {
+                if point_in_rect(mouse_x, mouse_y, back_x, back_y, back_w, back_h) {
                     MenuAction::BackToMainMenu
                 } else {
                     MenuAction::None
@@ -465,6 +590,7 @@ impl HudRenderer {
         height: f32,
         settings: EngineSettings,
         menu_state: MenuState,
+        loading_stage: &LoadingStage,
         cursor_pos: (f32, f32),
         queue: &wgpu::Queue,
         device: &wgpu::Device,
@@ -488,15 +614,14 @@ impl HudRenderer {
 
         let add_quad = |verts: &mut Vec<HudVertex>, idxs: &mut Vec<u16>, x: f32, y: f32, w: f32, h: f32, uv_min: [f32; 2], uv_max: [f32; 2], color: [f32; 4]| {
             let start_idx = verts.len() as u16;
-
             let p0 = to_ndc(x, y);
             let p1 = to_ndc(x + w, y);
             let p2 = to_ndc(x + w, y + h);
             let p3 = to_ndc(x, y + h);
 
-            verts.push(HudVertex { position: p0, tex_coords: [uv_min[0], uv_min[1]], color });
+            verts.push(HudVertex { position: p0, tex_coords: uv_min, color });
             verts.push(HudVertex { position: p1, tex_coords: [uv_max[0], uv_min[1]], color });
-            verts.push(HudVertex { position: p2, tex_coords: [uv_max[0], uv_max[1]], color });
+            verts.push(HudVertex { position: p2, tex_coords: uv_max, color });
             verts.push(HudVertex { position: p3, tex_coords: [uv_min[0], uv_max[1]], color });
 
             idxs.push(start_idx + 0);
@@ -547,260 +672,241 @@ impl HudRenderer {
             add_text(verts, idxs, text, tx, ty, scale, color);
         };
 
-        // --- 1. Render in-game FPS HUD if enabled ---
-        if settings.show_fps_hud {
-            let hud_x = 16.0;
-            let hud_y = 16.0;
-            let hud_w = 230.0;
-            let hud_h = 106.0;
+        let cx = width / 2.0;
+        let cy = height / 2.0;
+        let (mx, my) = cursor_pos;
 
-            // Background box with border styling
-            add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y, hud_w, hud_h, [0.03, 0.05, 0.08, 0.85]);
-            // Top accent glow line
-            add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y, hud_w, 2.5, [0.0, 0.85, 1.0, 1.0]);
-            // Outer subtle border
-            add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y, 1.0, hud_h, [0.15, 0.25, 0.35, 0.8]);
-            add_solid_rect(&mut vertices, &mut indices, hud_x + hud_w - 1.0, hud_y, 1.0, hud_h, [0.15, 0.25, 0.35, 0.8]);
-            add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y + hud_h - 1.0, hud_w, 1.0, [0.15, 0.25, 0.35, 0.8]);
+        // ==========================================
+        // 1. LOADING SCREEN / ASSET ERROR SCREEN
+        // ==========================================
+        match loading_stage {
+            LoadingStage::Loading { progress, status } => {
+                add_solid_rect(&mut vertices, &mut indices, 0.0, 0.0, width, height, [0.02, 0.03, 0.05, 1.0]);
 
-            // Title header
-            add_text(&mut vertices, &mut indices, "ORYON ENGINE", hud_x + 12.0, hud_y + 10.0, 1.2, [0.35, 0.85, 1.0, 0.95]);
-            // Separator line
-            add_solid_rect(&mut vertices, &mut indices, hud_x + 12.0, hud_y + 24.0, hud_w - 24.0, 1.0, [0.15, 0.25, 0.35, 0.6]);
+                let card_w = 560.0f32.min(width - 40.0);
+                let card_h = 240.0;
+                let card_x = cx - card_w / 2.0;
+                let card_y = cy - card_h / 2.0;
 
-            // Metric lines
-            let text_scale = 1.7;
-            let line_spacing = 22.0;
-            let start_text_y = hud_y + 32.0;
+                add_bordered_rect(
+                    &mut vertices,
+                    &mut indices,
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    [0.05, 0.07, 0.11, 0.95],
+                    [0.0, 0.85, 1.0, 0.8],
+                    2.0,
+                );
 
-            let fps_str = format!("FPS:    {:.1}", self.fps_tracker.current_fps);
-            let avg_str = format!("AVG:    {:.1}", self.fps_tracker.avg_fps);
-            let low_str = format!("1% LOW: {:.1}", self.fps_tracker.one_percent_low);
+                add_centered_text(&mut vertices, &mut indices, "ORYON ENGINE", card_x, card_y + 24.0, card_w, 20.0, 2.2, [0.2, 0.9, 1.0, 1.0]);
+                add_centered_text(&mut vertices, &mut indices, "STREAMING 2K PBR TEXTURE ARRAYS & AUDIO", card_x, card_y + 55.0, card_w, 14.0, 1.1, [0.6, 0.75, 0.9, 0.85]);
 
-            add_text(&mut vertices, &mut indices, &fps_str, hud_x + 12.0, start_text_y, text_scale, [0.25, 0.95, 0.45, 1.0]);
-            add_text(&mut vertices, &mut indices, &avg_str, hud_x + 12.0, start_text_y + line_spacing, text_scale, [0.35, 0.85, 1.0, 1.0]);
-            add_text(&mut vertices, &mut indices, &low_str, hud_x + 12.0, start_text_y + line_spacing * 2.0, text_scale, [1.0, 0.72, 0.20, 1.0]);
-        }
+                let bar_x = card_x + 30.0;
+                let bar_y = card_y + 95.0;
+                let bar_w = card_w - 60.0;
+                let bar_h = 26.0;
 
-        // --- 2. Render Menu Overlay if in MainMenu or SettingsMenu ---
-        if menu_state != MenuState::InGame {
-            // Fullscreen backdrop dimming
-            add_solid_rect(&mut vertices, &mut indices, 0.0, 0.0, width, height, [0.01, 0.02, 0.05, 0.75]);
+                add_bordered_rect(
+                    &mut vertices,
+                    &mut indices,
+                    bar_x,
+                    bar_y,
+                    bar_w,
+                    bar_h,
+                    [0.02, 0.03, 0.05, 1.0],
+                    [0.2, 0.35, 0.5, 0.8],
+                    1.5,
+                );
 
-            let cx = width / 2.0;
-            let cy = height / 2.0;
-            let (mx, my) = cursor_pos;
-
-            match menu_state {
-                MenuState::InGame => {}
-                MenuState::MainMenu => {
-                    let card_w = 340.0;
-                    let card_h = 300.0;
-                    let card_x = cx - card_w / 2.0;
-                    let card_y = cy - card_h / 2.0;
-
-                    // Main Menu Card Background
-                    add_bordered_rect(&mut vertices, &mut indices, card_x, card_y, card_w, card_h, [0.04, 0.06, 0.10, 0.95], [0.15, 0.25, 0.38, 0.9], 1.5);
-                    // Top Accent bar
-                    add_solid_rect(&mut vertices, &mut indices, card_x, card_y, card_w, 3.0, [0.0, 0.85, 1.0, 1.0]);
-
-                    // Card Title
-                    add_centered_text(&mut vertices, &mut indices, "ORYON ENGINE", card_x, card_y + 18.0, card_w, 20.0, 1.8, [0.35, 0.85, 1.0, 1.0]);
-                    add_centered_text(&mut vertices, &mut indices, "PAUSE MENU", card_x, card_y + 40.0, card_w, 14.0, 1.1, [0.5, 0.65, 0.8, 0.8]);
-
-                    // Separator
-                    add_solid_rect(&mut vertices, &mut indices, card_x + 20.0, card_y + 64.0, card_w - 40.0, 1.0, [0.18, 0.28, 0.40, 0.7]);
-
-                    // Buttons
-                    let btn_x = cx - 130.0;
-                    let btn_w = 260.0;
-                    let btn_h = 44.0;
-
-                    // Button 1: RESUME
-                    let resume_y = card_y + 85.0;
-                    let resume_hover = point_in_rect(mx, my, btn_x, resume_y, btn_w, btn_h);
-                    let (res_bg, res_border, res_txt) = if resume_hover {
-                        ([0.10, 0.22, 0.35, 0.98], [0.0, 0.85, 1.0, 1.0], [0.0, 0.95, 1.0, 1.0])
-                    } else {
-                        ([0.06, 0.12, 0.18, 0.90], [0.18, 0.32, 0.48, 0.8], [0.85, 0.92, 1.0, 1.0])
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_x, resume_y, btn_w, btn_h, res_bg, res_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, "RESUME", btn_x, resume_y, btn_w, btn_h, 1.8, res_txt);
-
-                    // Button 2: SETTINGS (Between Resume and Quit)
-                    let settings_y = card_y + 145.0;
-                    let settings_hover = point_in_rect(mx, my, btn_x, settings_y, btn_w, btn_h);
-                    let (set_bg, set_border, set_txt) = if settings_hover {
-                        ([0.10, 0.22, 0.35, 0.98], [0.0, 0.85, 1.0, 1.0], [0.0, 0.95, 1.0, 1.0])
-                    } else {
-                        ([0.06, 0.12, 0.18, 0.90], [0.18, 0.32, 0.48, 0.8], [0.85, 0.92, 1.0, 1.0])
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_x, settings_y, btn_w, btn_h, set_bg, set_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, "SETTINGS", btn_x, settings_y, btn_w, btn_h, 1.8, set_txt);
-
-                    // Button 3: QUIT
-                    let quit_y = card_y + 205.0;
-                    let quit_hover = point_in_rect(mx, my, btn_x, quit_y, btn_w, btn_h);
-                    let (quit_bg, quit_border, quit_txt) = if quit_hover {
-                        ([0.30, 0.10, 0.14, 0.98], [1.0, 0.35, 0.40, 1.0], [1.0, 0.40, 0.45, 1.0])
-                    } else {
-                        ([0.15, 0.07, 0.10, 0.90], [0.45, 0.18, 0.22, 0.8], [0.95, 0.80, 0.82, 1.0])
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_x, quit_y, btn_w, btn_h, quit_bg, quit_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, "QUIT", btn_x, quit_y, btn_w, btn_h, 1.8, quit_txt);
+                let pct = progress.clamp(0.0, 1.0);
+                let fill_w = (bar_w - 4.0) * pct;
+                if fill_w > 0.0 {
+                    add_solid_rect(&mut vertices, &mut indices, bar_x + 2.0, bar_y + 2.0, fill_w, bar_h - 4.0, [0.0, 0.85, 1.0, 0.9]);
                 }
 
-                MenuState::SettingsMenu => {
-                    let card_w = 400.0;
-                    let card_h = 390.0;
-                    let card_x = cx - card_w / 2.0;
-                    let card_y = cy - card_h / 2.0;
+                let pct_str = format!("{:.0}%", pct * 100.0);
+                add_centered_text(&mut vertices, &mut indices, &pct_str, bar_x, bar_y, bar_w, bar_h, 1.4, [1.0, 1.0, 1.0, 1.0]);
 
-                    // Settings Card Background
-                    add_bordered_rect(&mut vertices, &mut indices, card_x, card_y, card_w, card_h, [0.04, 0.06, 0.10, 0.95], [0.15, 0.25, 0.38, 0.9], 1.5);
-                    add_solid_rect(&mut vertices, &mut indices, card_x, card_y, card_w, 3.0, [0.0, 0.85, 1.0, 1.0]);
+                add_centered_text(&mut vertices, &mut indices, status, card_x, card_y + 140.0, card_w, 16.0, 1.1, [0.75, 0.85, 0.95, 0.9]);
+                add_centered_text(&mut vertices, &mut indices, "Please wait...", card_x, card_y + 175.0, card_w, 14.0, 1.0, [0.4, 0.6, 0.8, 0.7]);
+            }
+            LoadingStage::Error(err_msg) => {
+                add_solid_rect(&mut vertices, &mut indices, 0.0, 0.0, width, height, [0.04, 0.01, 0.02, 1.0]);
 
-                    // Title
-                    add_centered_text(&mut vertices, &mut indices, "SETTINGS", card_x, card_y + 18.0, card_w, 20.0, 1.8, [0.35, 0.85, 1.0, 1.0]);
-                    add_centered_text(&mut vertices, &mut indices, "CONFIGURATION", card_x, card_y + 38.0, card_w, 14.0, 1.1, [0.5, 0.65, 0.8, 0.8]);
+                let card_w = 640.0f32.min(width - 40.0);
+                let card_h = 300.0;
+                let card_x = cx - card_w / 2.0;
+                let card_y = cy - card_h / 2.0;
 
-                    // Separator
-                    add_solid_rect(&mut vertices, &mut indices, card_x + 20.0, card_y + 60.0, card_w - 40.0, 1.0, [0.18, 0.28, 0.40, 0.7]);
+                add_bordered_rect(
+                    &mut vertices,
+                    &mut indices,
+                    card_x,
+                    card_y,
+                    card_w,
+                    card_h,
+                    [0.10, 0.03, 0.04, 0.96],
+                    [1.0, 0.25, 0.25, 0.9],
+                    2.5,
+                );
 
-                    let btn_right_x = cx + 10.0;
-                    let btn_right_w = 150.0;
-                    let btn_right_h = 34.0;
+                add_centered_text(&mut vertices, &mut indices, "ASSET LOAD ERROR", card_x, card_y + 25.0, card_w, 20.0, 2.2, [1.0, 0.35, 0.35, 1.0]);
+                add_solid_rect(&mut vertices, &mut indices, card_x + 40.0, card_y + 60.0, card_w - 80.0, 1.5, [0.8, 0.2, 0.2, 0.6]);
 
-                    // Row 1: FPS HUD ON/OFF Toggle
-                    let row1_y = card_y + 76.0;
-                    add_text(&mut vertices, &mut indices, "FPS HUD:", card_x + 30.0, row1_y + 8.0, 1.6, [0.85, 0.92, 1.0, 1.0]);
+                add_centered_text(&mut vertices, &mut indices, "Required asset could not be found or opened:", card_x, card_y + 80.0, card_w, 16.0, 1.2, [0.9, 0.8, 0.8, 0.9]);
+                add_centered_text(&mut vertices, &mut indices, err_msg, card_x, card_y + 115.0, card_w, 18.0, 1.1, [1.0, 0.9, 0.4, 1.0]);
 
-                    let toggle_hud_hover = point_in_rect(mx, my, btn_right_x, row1_y, btn_right_w, btn_right_h);
-                    let (tog_label, tog_bg, tog_border, tog_txt) = if settings.show_fps_hud {
-                        if toggle_hud_hover {
-                            ("[ ON ]", [0.12, 0.35, 0.18, 0.98], [0.3, 0.95, 0.5, 1.0], [0.4, 0.98, 0.6, 1.0])
-                        } else {
-                            ("[ ON ]", [0.08, 0.25, 0.12, 0.92], [0.2, 0.80, 0.4, 0.9], [0.3, 0.95, 0.5, 1.0])
+                add_centered_text(&mut vertices, &mut indices, "Ensure 'assets/Tiles', 'assets/Gold', 'assets/Brushed_Copper',", card_x, card_y + 160.0, card_w, 14.0, 1.0, [0.8, 0.7, 0.7, 0.8]);
+                add_centered_text(&mut vertices, &mut indices, "and 'assets/music.mp3' exist in the project root.", card_x, card_y + 180.0, card_w, 14.0, 1.0, [0.8, 0.7, 0.7, 0.8]);
+
+                add_centered_text(&mut vertices, &mut indices, "Press ESC or Q to Exit.", card_x, card_y + 235.0, card_w, 18.0, 1.3, [0.6, 0.85, 1.0, 1.0]);
+            }
+            LoadingStage::Ready => {
+                if settings.show_fps_hud {
+                    let hud_x = 16.0;
+                    let hud_y = 16.0;
+                    let hud_w = 240.0;
+                    let hud_h = 110.0;
+
+                    add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y, hud_w, hud_h, [0.03, 0.05, 0.08, 0.85]);
+                    add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y, hud_w, 2.5, [0.0, 0.85, 1.0, 1.0]);
+                    add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y, 1.0, hud_h, [0.15, 0.25, 0.35, 0.8]);
+                    add_solid_rect(&mut vertices, &mut indices, hud_x + hud_w - 1.0, hud_y, 1.0, hud_h, [0.15, 0.25, 0.35, 0.8]);
+                    add_solid_rect(&mut vertices, &mut indices, hud_x, hud_y + hud_h - 1.0, hud_w, 1.0, [0.15, 0.25, 0.35, 0.8]);
+
+                    add_text(&mut vertices, &mut indices, "ORYON ENGINE", hud_x + 12.0, hud_y + 10.0, 1.2, [0.35, 0.85, 1.0, 0.95]);
+                    add_solid_rect(&mut vertices, &mut indices, hud_x + 12.0, hud_y + 24.0, hud_w - 24.0, 1.0, [0.15, 0.25, 0.35, 0.6]);
+
+                    let text_scale = 1.7;
+                    let line_spacing = 22.0;
+                    let start_text_y = hud_y + 32.0;
+
+                    let fps_str = format!("FPS:    {:.1}", self.fps_tracker.current_fps);
+                    let avg_str = format!("AVG:    {:.1}", self.fps_tracker.avg_fps);
+                    let low_str = format!("1% LOW: {:.1}", self.fps_tracker.one_percent_low);
+
+                    add_text(&mut vertices, &mut indices, &fps_str, hud_x + 12.0, start_text_y, text_scale, [0.25, 0.95, 0.45, 1.0]);
+                    add_text(&mut vertices, &mut indices, &avg_str, hud_x + 12.0, start_text_y + line_spacing, text_scale, [0.35, 0.85, 1.0, 1.0]);
+                    add_text(&mut vertices, &mut indices, &low_str, hud_x + 12.0, start_text_y + line_spacing * 2.0, text_scale, [1.0, 0.72, 0.20, 1.0]);
+                }
+
+                if menu_state != MenuState::InGame {
+                    add_solid_rect(&mut vertices, &mut indices, 0.0, 0.0, width, height, [0.01, 0.02, 0.05, 0.80]);
+
+                    match menu_state {
+                        MenuState::InGame => {}
+                        MenuState::MainMenu => {
+                            let card_w = 340.0;
+                            let card_h = 300.0;
+                            let card_x = cx - card_w / 2.0;
+                            let card_y = cy - card_h / 2.0;
+
+                            add_bordered_rect(&mut vertices, &mut indices, card_x, card_y, card_w, card_h, [0.04, 0.06, 0.10, 0.95], [0.0, 0.85, 1.0, 0.9], 2.0);
+                            add_centered_text(&mut vertices, &mut indices, "ORYON ENGINE", card_x, card_y + 20.0, card_w, 20.0, 2.0, [0.2, 0.9, 1.0, 1.0]);
+                            add_centered_text(&mut vertices, &mut indices, "PAUSED", card_x, card_y + 45.0, card_w, 14.0, 1.2, [0.7, 0.8, 0.9, 0.8]);
+
+                            let btn_w = 260.0;
+                            let btn_h = 44.0;
+                            let btn_x = cx - btn_w / 2.0;
+
+                            let draw_button = |verts: &mut Vec<HudVertex>, idxs: &mut Vec<u16>, text: &str, bx: f32, by: f32| {
+                                let hovered = point_in_rect(mx, my, bx, by, btn_w, btn_h);
+                                let bg = if hovered { [0.0, 0.55, 0.85, 0.95] } else { [0.08, 0.14, 0.22, 0.9] };
+                                let border = if hovered { [0.4, 0.9, 1.0, 1.0] } else { [0.2, 0.4, 0.6, 0.7] };
+                                add_bordered_rect(verts, idxs, bx, by, btn_w, btn_h, bg, border, 1.5);
+                                add_centered_text(verts, idxs, text, bx, by, btn_w, btn_h, 1.6, [1.0, 1.0, 1.0, 1.0]);
+                            };
+
+                            draw_button(&mut vertices, &mut indices, "RESUME", btn_x, card_y + 85.0);
+                            draw_button(&mut vertices, &mut indices, "SETTINGS", btn_x, card_y + 145.0);
+                            draw_button(&mut vertices, &mut indices, "QUIT", btn_x, card_y + 205.0);
                         }
-                    } else {
-                        if toggle_hud_hover {
-                            ("[ OFF ]", [0.25, 0.12, 0.12, 0.98], [0.7, 0.30, 0.30, 1.0], [0.9, 0.60, 0.60, 1.0])
-                        } else {
-                            ("[ OFF ]", [0.15, 0.08, 0.08, 0.92], [0.5, 0.20, 0.20, 0.8], [0.7, 0.50, 0.50, 0.9])
+                        MenuState::SettingsMenu => {
+                            let card_w = 520.0f32.min(width - 30.0);
+                            let card_h = 560.0;
+                            let card_x = cx - card_w / 2.0;
+                            let card_y = cy - card_h / 2.0;
+
+                            add_bordered_rect(&mut vertices, &mut indices, card_x, card_y, card_w, card_h, [0.04, 0.06, 0.10, 0.95], [0.0, 0.85, 1.0, 0.9], 2.0);
+                            add_centered_text(&mut vertices, &mut indices, "GRAPHICS & SOUND SETTINGS", card_x, card_y + 18.0, card_w, 20.0, 1.8, [0.2, 0.9, 1.0, 1.0]);
+
+                            let start_y = card_y + 60.0;
+                            let row_spacing = 38.0;
+                            let label_x = card_x + 25.0;
+                            let btn_w = 210.0;
+                            let btn_h = 30.0;
+                            let btn_x = cx + 15.0;
+
+                            let draw_setting_row = |verts: &mut Vec<HudVertex>, idxs: &mut Vec<u16>, title: &str, val_str: &str, row_idx: usize| {
+                                let ry = start_y + (row_idx as f32) * row_spacing;
+                                add_text(verts, idxs, title, label_x, ry + 7.0, 1.3, [0.85, 0.9, 0.95, 1.0]);
+
+                                let hovered = point_in_rect(mx, my, btn_x, ry, btn_w, btn_h);
+                                let bg = if hovered { [0.0, 0.55, 0.85, 0.95] } else { [0.08, 0.14, 0.22, 0.9] };
+                                let border = if hovered { [0.4, 0.9, 1.0, 1.0] } else { [0.2, 0.4, 0.6, 0.7] };
+
+                                add_bordered_rect(verts, idxs, btn_x, ry, btn_w, btn_h, bg, border, 1.5);
+                                add_centered_text(verts, idxs, val_str, btn_x, ry, btn_w, btn_h, 1.2, [1.0, 1.0, 1.0, 1.0]);
+                            };
+
+                            draw_setting_row(&mut vertices, &mut indices, "FPS OVERLAY", if settings.show_fps_hud { "ENABLED" } else { "DISABLED" }, 0);
+                            draw_setting_row(&mut vertices, &mut indices, "VERTICAL SYNC", if settings.vsync { "ENABLED" } else { "DISABLED" }, 1);
+                            draw_setting_row(&mut vertices, &mut indices, "FRAME RATE CAP", settings.fps_cap.label(), 2);
+                            draw_setting_row(&mut vertices, &mut indices, "RAYTRACED SHADOWS", if settings.shadows { "SOFT (ON)" } else { "OFF" }, 3);
+                            draw_setting_row(&mut vertices, &mut indices, "3D AUDIO VOLUME", settings.audio_volume.label(), 4);
+                            draw_setting_row(&mut vertices, &mut indices, "TEXTURE RESOLUTION", settings.texture_res.label(), 5);
+                            draw_setting_row(&mut vertices, &mut indices, "TEXTURE FILTERING", settings.texture_filter.label(), 6);
+                            draw_setting_row(&mut vertices, &mut indices, "ANTI-ALIASING", settings.anti_aliasing.label(), 7);
+                            draw_setting_row(&mut vertices, &mut indices, "PARALLAX OCCLUSION", settings.pom_mode.label(), 8);
+                            draw_setting_row(&mut vertices, &mut indices, "REFLECTIONS", settings.reflections_mode.label(), 9);
+
+                            let back_w = 260.0;
+                            let back_h = 42.0;
+                            let back_x = cx - back_w / 2.0;
+                            let back_y = card_y + card_h - 60.0;
+
+                            let hovered_back = point_in_rect(mx, my, back_x, back_y, back_w, back_h);
+                            let bg_back = if hovered_back { [0.0, 0.55, 0.85, 0.95] } else { [0.08, 0.14, 0.22, 0.9] };
+                            let border_back = if hovered_back { [0.4, 0.9, 1.0, 1.0] } else { [0.2, 0.4, 0.6, 0.7] };
+                            add_bordered_rect(&mut vertices, &mut indices, back_x, back_y, back_w, back_h, bg_back, border_back, 1.5);
+                            add_centered_text(&mut vertices, &mut indices, "BACK", back_x, back_y, back_w, back_h, 1.6, [1.0, 1.0, 1.0, 1.0]);
                         }
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_right_x, row1_y, btn_right_w, btn_right_h, tog_bg, tog_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, tog_label, btn_right_x, row1_y, btn_right_w, btn_right_h, 1.5, tog_txt);
-
-                    // Row 2: VSync Toggle
-                    let row2_y = card_y + 120.0;
-                    add_text(&mut vertices, &mut indices, "VSYNC:", card_x + 30.0, row2_y + 8.0, 1.6, [0.85, 0.92, 1.0, 1.0]);
-
-                    let toggle_vsync_hover = point_in_rect(mx, my, btn_right_x, row2_y, btn_right_w, btn_right_h);
-                    let (vsync_label, vsync_bg, vsync_border, vsync_txt) = if settings.vsync {
-                        if toggle_vsync_hover {
-                            ("[ ON ]", [0.12, 0.35, 0.18, 0.98], [0.3, 0.95, 0.5, 1.0], [0.4, 0.98, 0.6, 1.0])
-                        } else {
-                            ("[ ON ]", [0.08, 0.25, 0.12, 0.92], [0.2, 0.80, 0.4, 0.9], [0.3, 0.95, 0.5, 1.0])
-                        }
-                    } else {
-                        if toggle_vsync_hover {
-                            ("[ OFF ]", [0.25, 0.12, 0.12, 0.98], [0.7, 0.30, 0.30, 1.0], [0.9, 0.60, 0.60, 1.0])
-                        } else {
-                            ("[ OFF ]", [0.15, 0.08, 0.08, 0.92], [0.5, 0.20, 0.20, 0.8], [0.7, 0.50, 0.50, 0.9])
-                        }
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_right_x, row2_y, btn_right_w, btn_right_h, vsync_bg, vsync_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, vsync_label, btn_right_x, row2_y, btn_right_w, btn_right_h, 1.5, vsync_txt);
-
-                    // Row 3: FPS Cap Selector
-                    let row3_y = card_y + 164.0;
-                    add_text(&mut vertices, &mut indices, "FPS CAP:", card_x + 30.0, row3_y + 8.0, 1.6, [0.85, 0.92, 1.0, 1.0]);
-
-                    let fps_cap_hover = point_in_rect(mx, my, btn_right_x, row3_y, btn_right_w, btn_right_h);
-                    let (cap_bg, cap_border, cap_txt) = if fps_cap_hover {
-                        ([0.10, 0.22, 0.35, 0.98], [0.0, 0.85, 1.0, 1.0], [0.0, 0.95, 1.0, 1.0])
-                    } else {
-                        ([0.06, 0.12, 0.18, 0.90], [0.18, 0.32, 0.48, 0.8], [0.85, 0.92, 1.0, 1.0])
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_right_x, row3_y, btn_right_w, btn_right_h, cap_bg, cap_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, settings.fps_cap.label(), btn_right_x, row3_y, btn_right_w, btn_right_h, 1.4, cap_txt);
-
-                    // Row 4: Shadows Toggle
-                    let row4_y = card_y + 208.0;
-                    add_text(&mut vertices, &mut indices, "SHADOWS:", card_x + 30.0, row4_y + 8.0, 1.6, [0.85, 0.92, 1.0, 1.0]);
-
-                    let toggle_shadow_hover = point_in_rect(mx, my, btn_right_x, row4_y, btn_right_w, btn_right_h);
-                    let (shadow_label, shadow_bg, shadow_border, shadow_txt) = if settings.shadows {
-                        if toggle_shadow_hover {
-                            ("[ ON ]", [0.12, 0.35, 0.18, 0.98], [0.3, 0.95, 0.5, 1.0], [0.4, 0.98, 0.6, 1.0])
-                        } else {
-                            ("[ ON ]", [0.08, 0.25, 0.12, 0.92], [0.2, 0.80, 0.4, 0.9], [0.3, 0.95, 0.5, 1.0])
-                        }
-                    } else {
-                        if toggle_shadow_hover {
-                            ("[ OFF ]", [0.25, 0.12, 0.12, 0.98], [0.7, 0.30, 0.30, 1.0], [0.9, 0.60, 0.60, 1.0])
-                        } else {
-                            ("[ OFF ]", [0.15, 0.08, 0.08, 0.92], [0.5, 0.20, 0.20, 0.8], [0.7, 0.50, 0.50, 0.9])
-                        }
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, btn_right_x, row4_y, btn_right_w, btn_right_h, shadow_bg, shadow_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, shadow_label, btn_right_x, row4_y, btn_right_w, btn_right_h, 1.5, shadow_txt);
-
-                    // Separator before Back
-                    add_solid_rect(&mut vertices, &mut indices, card_x + 20.0, card_y + 258.0, card_w - 40.0, 1.0, [0.18, 0.28, 0.40, 0.7]);
-
-                    // Row 5: BACK button
-                    let back_x = cx - 130.0;
-                    let back_y = card_y + 278.0;
-                    let back_w = 260.0;
-                    let back_h = 42.0;
-
-                    let back_hover = point_in_rect(mx, my, back_x, back_y, back_w, back_h);
-                    let (back_bg, back_border, back_txt) = if back_hover {
-                        ([0.10, 0.22, 0.35, 0.98], [0.0, 0.85, 1.0, 1.0], [0.0, 0.95, 1.0, 1.0])
-                    } else {
-                        ([0.06, 0.12, 0.18, 0.90], [0.18, 0.32, 0.48, 0.8], [0.85, 0.92, 1.0, 1.0])
-                    };
-                    add_bordered_rect(&mut vertices, &mut indices, back_x, back_y, back_w, back_h, back_bg, back_border, 1.5);
-                    add_centered_text(&mut vertices, &mut indices, "BACK", back_x, back_y, back_w, back_h, 1.8, back_txt);
+                    }
                 }
             }
         }
 
-
-        // Upload vertex & index data to GPU buffers
         self.num_indices = indices.len() as u32;
+        if self.num_indices == 0 {
+            return;
+        }
 
         if vertices.len() > self.vertex_capacity {
             self.vertex_capacity = vertices.len() * 2;
             self.vertex_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("HUD Vertex Buffer"),
-                size: (self.vertex_capacity * std::mem::size_of::<HudVertex>()) as u64,
+                label: Some("HUD Vertex Buffer Resize"),
+                size: (self.vertex_capacity * std::mem::size_of::<HudVertex>()) as wgpu::BufferAddress,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
+        queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
 
         if indices.len() > self.index_capacity {
             self.index_capacity = indices.len() * 2;
             self.index_buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("HUD Index Buffer"),
-                size: (self.index_capacity * std::mem::size_of::<u16>()) as u64,
+                label: Some("HUD Index Buffer Resize"),
+                size: (self.index_capacity * std::mem::size_of::<u16>()) as wgpu::BufferAddress,
                 usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
         }
-
-        if !vertices.is_empty() {
-            queue.write_buffer(&self.vertex_buffer, 0, bytemuck::cast_slice(&vertices));
-        }
-        if !indices.is_empty() {
-            queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
-        }
+        queue.write_buffer(&self.index_buffer, 0, bytemuck::cast_slice(&indices));
     }
 
-    pub fn draw<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+    pub fn render<'rp>(&'rp self, render_pass: &mut wgpu::RenderPass<'rp>) {
         if self.num_indices > 0 {
             render_pass.set_pipeline(&self.pipeline);
             render_pass.set_bind_group(0, &self.bind_group, &[]);
