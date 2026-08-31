@@ -1,6 +1,6 @@
 # OryonEngine
 
-A high-performance, real-time PBR GPU Raytracer and custom 3D game engine written from scratch in Rust and wgpu (Vulkan / Metal / DirectX 12).
+A high-performance, real-time PBR GPU Raytracer, Raytraced 3D Spatial Audio system, and custom 3D game engine written from scratch in Rust and wgpu (Vulkan / Metal / DirectX 12).
 
 ![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)
 ![wgpu](https://img.shields.io/badge/wgpu-Vulkan%20%7C%20Metal%20%7C%20DX12-blue?style=for-the-badge)
@@ -14,28 +14,46 @@ A high-performance, real-time PBR GPU Raytracer and custom 3D game engine writte
 ### GPU Raytracer (src/shader.wgsl)
 - **Mathematical Ray-AABB Intersections**: Pixel-perfect geometry raymarching executing entirely inside fragment shaders over full-screen quads without rasterizer vertex overhead.
 - **Microfacet Cook-Torrance GGX PBR**: Physically-based rendering evaluating Fresnel-Schlick, GGX normal distribution, and Smith geometric attenuation for conductor metals and dielectrics.
-- **Parallax Occlusion Mapping (POM)**: Deep displacement ray stepping with sub-layer interpolation for realistic tactile depth on tile grout seams and bevels.
-- **Multi-Bounce Raytraced Reflections**: Real-time secondary specular reflections allowing metallic surfaces to reflect the sky, procedural sun, and surrounding geometry.
+- **Linear Color & Hardware sRGB Pipeline**: Albedo textures decoded automatically to linear space on sampling; PBR shading performed in linear float space; hardware-accelerated sRGB encoding applied on surface presentation.
+- **Dynamic Parallax Occlusion Mapping (POM)**: Real-time displacement ray stepping with sub-layer interpolation and adjustable quality steps (Ultra 28 steps, High 16 steps, Medium 8 steps, or Off).
+- **Multi-Bounce Raytraced Reflections**: Real-time secondary specular reflections allowing metallic surfaces to reflect the sky, procedural sun, and surrounding geometry with configurable bounce limits.
 - **Contact-Hardened Soft Shadows**: Raytraced directional shadows with distance-based penumbra falloff.
-- **4x Rotated Grid Subpixel Anti-Aliasing (RGSS AA)**: Multi-sample jittered ray casting per pixel eliminating jagged geometric edges and specular sparkling.
+- **Configurable Anti-Aliasing (AA)**: 4x Rotated Grid Subpixel Anti-Aliasing (RGSS AA), 2x AA, or Off (1x) with jittered subpixel ray paths.
+- **Dynamic Texture LOD Bias**: Real-time texture resolution switching between 2K, 1K, 512px, and 256px.
 - **Atmospheric Scattering Sky & Sun**: Multi-phase Rayleigh/Mie scattering with dynamic altitude gradients and horizon haze.
 - **ACES Filmic Tone Mapping**: Industry-standard photorealistic contrast and highlight compression.
 
 ---
 
-### Texture Streaming & Mipmapping (src/texture.rs)
-- **2K PBR Texture Arrays**: Streaming 2048x2048 texture sets for Albedo, Tangent-Space NormalGL, Ambient Occlusion, Roughness, Metalness, and Displacement:
-  - **Ceramic/Stone Tiles**: `assets/Tiles/` (`Tiles138`)
-  - **Gold**: `assets/Gold/` (`Metal048C`)
-  - **Brushed Copper**: `assets/Brushed_Copper/` (`Metal058A`)
-- **12-Level Mipmap Pyramids**: Complete 2048x2048 to 1x1 Lanczos3 downsampled mip chains with normalized tangent normals for artifact-free trilinear filtering at any distance.
+### Loading Screen & Graceful Error Handling (src/hud.rs, src/texture.rs)
+- **Instant Window Launch**: Graphics window opens immediately (< 50ms) without blocking the main event loop.
+- **Asynchronous Asset Streaming & Progress Bar**: Renders an animated live progress bar with asset status descriptions while 2K PBR materials and mipmaps stream in a background worker thread.
+- **Graceful Asset Missing Screen**: Displays a clear, styled Error Screen inside the graphics window if an asset is missing or corrupted, providing clear instructions instead of panicking or crashing.
 
 ---
 
-### Gameplay, Controls & HUD (src/main.rs, src/hud.rs, src/camera.rs)
+### Directional 3D Audio Engine (src/audio.rs)
+- **Binaural 3D Spatial Panning**: Directional stereo panning computed continuously from the player's head orientation and right vectors.
+- **Acoustic Distance Attenuation**: Smooth falloff model ensuring music remains spatialized without abruptly cutting off.
+- **Raytraced Acoustic Line-of-Sight Occlusion**: Casts physical acoustic rays between sound emitters and the player's ears, simulating sound obstruction behind solid blocks.
+- **Adjustable Audio Levels**: Real-time volume controls (100%, 75%, 50%, 25%, Mute) accessible directly from the settings menu.
+- **Endless Background Soundtrack**: Seamless non-blocking decoded audio looping.
+
+---
+
+### Real-Time Settings & HUD (src/hud.rs)
 - **FPS Controller**: Smooth WASD movement, jumping, cursor locking, and AABB sweeping terrain collision.
-- **Pause & Settings Menu**: Press `Escape` to toggle the pause menu, adjust V-Sync, change FPS caps (30, 60, 120, 144, 240, Unlimited), or toggle shadows and the FPS HUD.
-- **Performance Profiling**: Built-in rolling FPS tracker displaying real-time FPS, frame averages, and 1% low metrics.
+- **In-Game Settings Menu (`Escape`)**:
+  - **Texture Resolution**: `2K (2048)`, `1K (1024)`, `512px`, `256px`
+  - **Texture Filtering**: `Trilinear (Mipmapped)`, `Bilinear`, `Nearest / Point`
+  - **Anti-Aliasing**: `4x RGSS AA`, `2x AA`, `Off`
+  - **Parallax Occlusion (POM)**: `Ultra`, `High`, `Medium`, `Off`
+  - **Raytraced Reflections**: `Multi-Bounce (3x)`, `Single Bounce (1x)`, `Off`
+  - **Raytraced Soft Shadows**: `On` / `Off`
+  - **3D Audio Volume**: `100%`, `75%`, `50%`, `25%`, `Muted`
+  - **Vertical Sync (V-Sync)**: `Enabled` / `Disabled`
+  - **Frame Rate Cap**: `30`, `60`, `120`, `144`, `240`, `Unlimited`
+  - **FPS Overlay**: Real-time FPS, rolling average, and 1% low metrics.
 
 ---
 
@@ -48,6 +66,7 @@ A high-performance, real-time PBR GPU Raytracer and custom 3D game engine writte
 | **Mouse Move** | Look around (FPS camera) |
 | **Escape** | Open / Close Main Menu & Settings (Unlocks Cursor) |
 | **Left Click** | Interact with Menu Buttons |
+| **Q / Esc** | Exit from Asset Error Screen |
 
 ---
 
@@ -56,8 +75,9 @@ A high-performance, real-time PBR GPU Raytracer and custom 3D game engine writte
 ### Prerequisites
 - [Rust](https://www.rust-lang.org/tools/install) (2024 edition or newer)
 - A GPU supporting Vulkan, Metal, or DirectX 12
+- Audio output device (ALSA/PulseAudio/PipeWire on Linux, WASAPI on Windows)
 
-### Installation & Run
+### Build & Run
 
 ```bash
 # Clone the repository
@@ -67,8 +87,23 @@ cd OryonEngine
 # Run in debug mode
 cargo run
 
-# Or build optimized release mode
+# Or run optimized release mode
 cargo run --release
+```
+
+### Cross-Compilation
+
+#### Linux Release (Native)
+```bash
+cargo build --release
+# Output: target/release/OryonEngine
+```
+
+#### Windows Release (Cross-Compilation via Podman)
+```bash
+podman run --net=host --rm -v "$(pwd)":/app -w /app docker.io/library/rust:bookworm \
+  bash -c "apt-get update && apt-get install -y gcc-mingw-w64-x86-64 && rustup target add x86_64-pc-windows-gnu && cargo build --target x86_64-pc-windows-gnu --release"
+# Output: target/x86_64-pc-windows-gnu/release/OryonEngine.exe
 ```
 
 ---
@@ -77,15 +112,17 @@ cargo run --release
 
 ```
 OryonEngine/
-├── assets/                  # 2K PBR Texture Sets (Albedo, Normal, ORM, Displacement)
+├── assets/                  # 2K PBR Texture Sets & Soundtrack
 │   ├── Brushed_Copper/
 │   ├── Gold/
-│   └── Tiles/
+│   ├── Tiles/
+│   └── music.mp3
 ├── src/
+│   ├── audio.rs             # Directional 3D Audio & Raytraced Occlusion
 │   ├── camera.rs            # FPS Camera & AABB Collision Physics
-│   ├── engine.rs            # wgpu Render Loop & Scene State
+│   ├── engine.rs            # Async Asset Streaming, Swapchain & wgpu Pipeline
 │   ├── font.rs              # Bitmap Font Atlas Generator
-│   ├── hud.rs               # 2D Vector UI, Menu & FPS Tracker
+│   ├── hud.rs               # Loading Bar, Error Screen, Menu & FPS HUD
 │   ├── main.rs              # Application Entry & winit Event Loop
 │   ├── shader.wgsl          # Raytracer, PBR BRDF, POM, ACES Tone Mapping
 │   └── texture.rs           # PBR Texture Loader, Mipmapping & Samplers
@@ -98,10 +135,8 @@ OryonEngine/
 
 ## Credits & Acknowledgements
 
-The PBR texture materials included in the `assets/` directory are provided by [ambientCG](https://ambientcg.com) and released under the Creative Commons CC0 1.0 Universal Public Domain Dedication:
-- `Tiles138` by ambientCG
-- `Metal048C` (Gold) by ambientCG
-- `Metal058A` (Brushed Copper) by ambientCG
+- **PBR Textures**: Texture materials in `assets/` are provided by [ambientCG](https://ambientcg.com) under the Creative Commons CC0 1.0 Universal Public Domain Dedication (`Tiles138`, `Metal048C`, `Metal058A`).
+- **Music Soundtrack**: Music by <a href="https://pixabay.com/users/paulyudin-27739282/?utm_source=link-attribution&utm_medium=referral&utm_campaign=music&utm_content=573991">Pavel Bekirov</a> from <a href="https://pixabay.com/music//?utm_source=link-attribution&utm_medium=referral&utm_campaign=music&utm_content=573991">Pixabay</a>.
 
 ---
 
