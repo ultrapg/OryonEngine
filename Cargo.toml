@@ -1,0 +1,14 @@
+[package]
+name = "OryonEngine"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+cgmath = "0.18.0"
+env_logger = "0.11.11"
+log = "0.4.34"
+pollster = "1.0.1"
+wgpu = "30.0.1"
+winit = "0.30.13"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
